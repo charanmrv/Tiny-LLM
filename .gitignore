@@ -1,0 +1,58 @@
+﻿# Dependencies and build output
+node_modules/
+dist/
+build/
+release/
+out/
+coverage/
+*.log
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+*.py[cod]
+backend/build/
+backend/dist/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Personal data and local AI databases
+tinyllm/
+packaging/initial-data/
+**/vector_db/
+**/chroma_db/
+**/chroma/
+*.sqlite
+*.sqlite3
+*.db
+
+# Backups and generated installers
+packaging-backup/
+tinyllm_fix_backups/
+*.bak
+*.exe
+*.dmg
+*.msi
+*.AppImage
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Timestamped copies of private packaging data
+packaging/initial-data.backup_*/
+
+# Exclude the old outer frontend copy
+/frontend/*
+
+# Keep the actual v3 application
+!/frontend/frontend/
+
+# Exclude the obsolete nested v2 copy
+/frontend/frontend/frontend/

@@ -1,0 +1,77 @@
+{
+  "name": "tiny-llm",
+  "private": true,
+  "version": "3.0.0",
+  "type": "module",
+  "main": "electron.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "lint": "eslint .",
+    "preview": "vite preview",
+    "electron": "electron .",
+    "app:dev": "concurrently -k \"npm run dev -- --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
+    "backend:build": "cd ../.. && backend\\.venv\\Scripts\\python.exe -m PyInstaller --noconfirm --clean --onedir --name TinyLLMBackend --paths backend --distpath backend\\dist --workpath backend\\build --specpath backend backend\\launcher.py --hidden-import ocr_diagrams --hidden-import multipart --hidden-import uvicorn.logging --hidden-import uvicorn.loops --hidden-import uvicorn.loops.auto --hidden-import uvicorn.protocols --hidden-import uvicorn.protocols.http --hidden-import uvicorn.protocols.http.auto --hidden-import uvicorn.lifespan --hidden-import uvicorn.lifespan.on --collect-all fastapi --collect-all starlette --collect-all uvicorn --collect-all chromadb --collect-all sentence_transformers --collect-all transformers --collect-all tokenizers --collect-all huggingface_hub --collect-all torch --collect-all torchvision --collect-all easyocr --collect-all cv2 --collect-all PIL --collect-all pymupdf --collect-all fitz --collect-all docx --collect-all ollama --collect-all onnxruntime --collect-all sklearn --collect-all scipy",
+    "app:build": "npm run build && npm run backend:build && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "latest",
+    "lucide-react": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "react-markdown": "^10.1.0",
+    "recharts": "latest",
+    "remark-gfm": "^4.0.1",
+    "typescript": "latest",
+    "vite": "latest"
+  },
+  "devDependencies": {
+    "@eslint/js": "latest",
+    "@types/react": "latest",
+    "@types/react-dom": "latest",
+    "concurrently": "latest",
+    "electron": "^45.3.3",
+    "electron-builder": "^26.18.0",
+    "eslint": "latest",
+    "typescript-eslint": "latest",
+    "wait-on": "latest"
+  },
+  "build": {
+    "appId": "com.tinyllm.studyassistant",
+    "productName": "Tiny LLM",
+    "asar": true,
+    "files": [
+      "dist/**/*",
+      "electron.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../../backend/dist/TinyLLMBackend",
+        "to": "backend"
+      },
+      {
+        "from": "../../packaging/initial-data",
+        "to": "initial-data"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Tiny LLM"
+    }
+  }
+}
