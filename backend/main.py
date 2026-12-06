@@ -91,6 +91,7 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5174",
         "http://127.0.0.1:5175",
+        "null",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -467,6 +468,7 @@ async def upload_document(
             "message": "Document processed and indexed successfully.",
             "filename": filename,
             "subject": subject_folder,
+            "relative_path": str(filepath.relative_to(SYLLABUS_DIR)),
             "chunks": chunk_count,
         }
 
@@ -660,19 +662,14 @@ p {{ white-space: pre-wrap; }}
 # RETRIEVAL
 # ==================================================
 
+
 def retrieve_study_material(
     query: str,
     subject: Optional[str],
     marks: int,
     document: Optional[str] = None
 ):
-    """
-    Hybrid retrieval:
-    - Preserve exact subject/document filters.
-    - Retrieve a wider candidate set.
-    - Rank using exact and approximate word overlap.
-    - Reject passages that do not provide meaningful evidence.
-    """
+    """Hybrid semantic and lexical retrieval with strict filters."""
 
     from difflib import SequenceMatcher
 
@@ -690,8 +687,8 @@ def retrieve_study_material(
 
     filters = []
 
-    if subject and subject.lower() != "all":
-        filters.append({"subject": subject})
+    if subject and subject.strip().lower() != "all":
+        filters.append({"subject": subject.strip()})
 
     if document:
         filters.append({"relative_path": document})
@@ -704,7 +701,11 @@ def retrieve_study_material(
         where_filter = None
 
     config = MARKS_CONFIG.get(marks, MARKS_CONFIG[5])
-    available_chunks = len(db.get(where=where_filter, include=[])["ids"]) if where_filter else total
+
+    available_chunks = (
+        len(db.get(where=where_filter, include=[])["ids"])
+        if where_filter else total
+    )
 
     if available_chunks == 0:
         return [], [], {
@@ -716,29 +717,36 @@ def retrieve_study_material(
     stop_words = {
         "the", "and", "for", "with", "from", "this", "that",
         "what", "when", "where", "which", "who", "why", "how",
-        "find", "using", "use", "explain", "describe", "write",
+        "find", "using", "use", "explain", "describe", "write", "does", "work", "system", "systems", "function", "functions", "human",
         "give", "show", "about", "into", "are", "was", "were",
         "is", "be", "to", "of", "in", "on", "an", "a", "as",
         "by", "or", "it", "its", "their", "your", "can",
+        "please", "define", "discuss", "list", "state",
     }
 
-    query_terms = {
-        token.lower()
-        for token in re.findall(r"[a-zA-Z0-9]+", query)
-        if len(token) >= 3 and token.lower() not in stop_words
-    }
+    def tokenize(value):
+        return [
+            token.lower().strip("._+-")
+            for token in re.findall(
+                r"[a-zA-Z0-9][a-zA-Z0-9_+#.+-]*",
+                value or ""
+            )
+            if token.strip("._+-")
+        ]
 
-    if not query_terms:
-        query_terms = {
-            token.lower()
-            for token in re.findall(r"[a-zA-Z0-9]+", query)
-            if len(token) >= 2
-        }
+    raw_terms = tokenize(query)
+    query_terms = list(dict.fromkeys(
+        term for term in raw_terms
+        if len(term) >= 2 and term not in stop_words
+    ))
+
+    normalized_query = " ".join((query or "").lower().split())
 
     retrieval_started = time.perf_counter()
 
     candidate_count = min(
-        max(config["chunks"] * 8, 24),
+        max(config["chunks"] * 16, 48),
+        80,
         available_chunks
     )
 
@@ -749,75 +757,136 @@ def retrieve_study_material(
         include=["documents", "metadatas", "distances"]
     )
 
-    candidates = []
-
     docs = results.get("documents", [[]])[0] or []
     metas = results.get("metadatas", [[]])[0] or []
     distances = results.get("distances", [[]])[0] or []
 
-    for chunk, metadata, distance in zip(docs, metas, distances):
+    candidates = []
+
+    for semantic_rank, (chunk, metadata, distance) in enumerate(
+        zip(docs, metas, distances), start=1
+    ):
         metadata = metadata or {}
 
-        # Keep the selected-document boundary absolute.
+        # Absolute selected-document boundary.
         if document and metadata.get("relative_path") != document:
             continue
 
-        doc_terms = {
-            token.lower()
-            for token in re.findall(r"[a-zA-Z0-9]+", chunk)
-        }
-
-        matched = 0
-        total_similarity = 0.0
-
-        for term in query_terms:
-            best = 0.0
-
-            if term in doc_terms:
-                best = 1.0
-            elif len(term) >= 4:
-                for word in doc_terms:
-                    if len(word) < 4:
-                        continue
-
-                    similarity = SequenceMatcher(
-                        None, term, word
-                    ).ratio()
-
-                    if similarity > best:
-                        best = similarity
-
-            total_similarity += best
-
-            if best >= 0.68:
-                matched += 1
-
-        average_similarity = (
-            total_similarity / len(query_terms)
-            if query_terms else 0
-        )
-
-        required_matches = 1 if len(query_terms) <= 2 else 2
-
-        if matched < required_matches or average_similarity < 0.35:
+        # Defensive subject boundary.
+        if (
+            subject
+            and subject.strip().lower() != "all"
+            and metadata.get("subject") != subject.strip()
+        ):
             continue
 
-        # Prefer stronger textual matches; use semantic distance
-        # only as a tie-breaker.
-        distance = float(distance) if distance is not None else 999.0
-        rank_score = average_similarity * 2.0 - distance * 0.001
+        lowered_chunk = (chunk or "").lower()
+        doc_terms = set(tokenize(chunk))
 
-        candidates.append((
-            rank_score,
-            chunk,
-            metadata
-        ))
+        exact_matches = sum(
+            1 for term in query_terms if term in doc_terms
+        )
 
-    candidates.sort(key=lambda item: item[0], reverse=True)
+        coverage = (
+            exact_matches / len(query_terms)
+            if query_terms else 0.0
+        )
 
-    selected = candidates[:config["chunks"]]
-    chunks = [item[1] for item in selected]
-    metadata = [item[2] for item in selected]
+        fuzzy_matches = 0
+
+        for term in query_terms:
+            if term in doc_terms or len(term) < 5:
+                continue
+
+            best_similarity = 0.0
+
+            for word in doc_terms:
+                if len(word) < 5:
+                    continue
+
+                similarity = SequenceMatcher(
+                    None, term, word
+                ).ratio()
+
+                best_similarity = max(best_similarity, similarity)
+
+            if best_similarity >= 0.86:
+                fuzzy_matches += 1
+
+        fuzzy_coverage = (
+            fuzzy_matches / len(query_terms)
+            if query_terms else 0.0
+        )
+
+        phrase_match = (
+            1.0
+            if normalized_query and normalized_query in lowered_chunk
+            else 0.0
+        )
+
+        lexical_score = (
+            0.70 * coverage
+            + 0.15 * fuzzy_coverage
+            + 0.15 * phrase_match
+        )
+
+        # Rank-based score avoids assumptions about distance units.
+        semantic_score = 1.0 / (semantic_rank ** 0.5)
+
+        combined_score = (
+            0.58 * semantic_score
+            + 0.42 * lexical_score
+        )
+
+        # Strict lexical relevance gate.
+        # Semantic similarity ranks candidates only after topic matching.
+        if not query_terms:
+            continue
+
+        if exact_matches == 0 and fuzzy_matches == 0:
+            continue
+
+        if coverage == 0 and fuzzy_coverage < 0.20:
+            continue
+
+        if exact_matches == 0 and fuzzy_coverage < 0.34:
+            continue
+        candidates.append({
+            "score": combined_score,
+            "semantic_rank": semantic_rank,
+            "lexical_score": lexical_score,
+            "chunk": chunk,
+            "metadata": metadata,
+        })
+
+    candidates.sort(
+        key=lambda item: (
+            item["score"],
+            item["lexical_score"],
+            -item["semantic_rank"],
+        ),
+        reverse=True
+    )
+
+    selected = []
+    seen_chunks = set()
+
+    for item in candidates:
+        normalized_chunk = " ".join(
+            (item["chunk"] or "").lower().split()
+        )
+
+        if not normalized_chunk or normalized_chunk in seen_chunks:
+            continue
+
+        seen_chunks.add(normalized_chunk)
+        selected.append(item)
+
+        if len(selected) >= config["chunks"]:
+            break
+
+    chunks = [item["chunk"] for item in selected]
+    metadata = [item["metadata"] for item in selected]
 
     retrieval_seconds = time.perf_counter() - retrieval_started
 
@@ -1043,6 +1112,31 @@ def ndjson_event(event_type, **payload):
     event = {"type": event_type, **payload}
     return json.dumps(event, ensure_ascii=False) + "\n"
 
+
+@app.post("/api/chat/prepare")
+def chat_prepare(request: ChatRequest):
+    try:
+        prepared = prepare_chat(request)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        logger.exception("Could not prepare Android chat")
+        raise HTTPException(status_code=500, detail=str(error))
+
+    return {
+        "status": "success",
+        "has_material": prepared["messages"] is not None,
+        "messages": prepared["messages"],
+        "sources": prepared["sources"],
+        "diagrams": prepared["diagrams"],
+        "timings": prepared["timings"],
+        "marks": prepared["marks"],
+        "fallback_answer": (
+            no_material_answer()
+            if prepared["messages"] is None
+            else None
+        ),
+    }
 
 @app.post("/api/chat/stream")
 def chat_stream(request: ChatRequest):
@@ -1464,3 +1558,6 @@ STUDY MATERIAL:
             status_code=500,
             detail=f"Question paper generation failed: {error}"
         )
+
+
+

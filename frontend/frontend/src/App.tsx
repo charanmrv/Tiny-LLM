@@ -1,4 +1,4 @@
-﻿
+
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ChangeEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -10,8 +10,18 @@ import {
   Trash2, RotateCcw, Brain, Target, Clock, Download, Eye
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { Capacitor, registerPlugin } from '@capacitor/core'
 
-const API = import.meta.env.DEV ? '' : 'http://127.0.0.1:8000'
+type LlamaNativePlugin = {
+  getVersion(): Promise<{ version: string }>
+  getModelPath(): Promise<{ path: string }>
+  loadModel(options: { path: string }): Promise<{ loaded: boolean; path: string }>
+  generate(options: { prompt: string; maxTokens?: number }): Promise<{ text: string }>
+}
+
+const LlamaNative = registerPlugin<LlamaNativePlugin>('LlamaNative')
+
+const API = import.meta.env.DEV ? '' : (Capacitor.getPlatform() === 'android' ? 'http://10.0.2.2:8000' : 'http://127.0.0.1:8000')
 
 type Page =
   | 'Overview' | 'AI Assistant' | 'My Library' | 'Exam Centre'
@@ -30,6 +40,15 @@ type Diagram = {
   page: number | null
   source: string
   url: string
+}
+
+type ChatTurn = {
+  id: string
+  question: string
+  answer: string
+  sources: string[]
+  diagrams: Diagram[]
+  createdAt: string
 }
 
 type Task = {
@@ -156,18 +175,28 @@ function App() {
 
   const [files, setFiles] = useState<FileItem[]>([])
   const [question, setQuestion] = useState('')
-  const [answer, setAnswer] = useState('')
-  const [sources, setSources] = useState<string[]>([])
-  const [diagrams, setDiagrams] = useState<Diagram[]>([])
-  const [subject, setSubject] = useState('All')
-  const [selectedDocument, setSelectedDocument] = useState('All')
+  const [chatTurns, setChatTurns] = useState<ChatTurn[]>(() =>
+    readStorage<ChatTurn[]>('tinyllm-chat-history', [])
+  )
+  const [subject, setSubject] = useState(() => readStorage<string>('tinyllm-chat-subject', 'All'))
+  const [selectedDocument, setSelectedDocument] = useState(() => readStorage<string>('tinyllm-chat-document', 'All'))
   const [viewingFile, setViewingFile] = useState<FileItem | null>(null)
   const [deletingFile, setDeletingFile] = useState<string | null>(null)
   const [marks, setMarks] = useState(5)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
+  const [nativeStatus, setNativeStatus] = useState('Not loaded')
+  const [nativeBusy, setNativeBusy] = useState(false)
+  const [nativeModelLoaded, setNativeModelLoaded] = useState(false)
+  const [nativeOutput, setNativeOutput] = useState('')
 
   const abortController = useRef<AbortController | null>(null)
+  const chatBodyRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const body = chatBodyRef.current
+    if (body) body.scrollTop = body.scrollHeight
+  }, [chatTurns, busy])
 
   const [year, setYear] = useState('Year_3')
   const [semester, setSemester] = useState('Sem_5')
@@ -208,6 +237,15 @@ function App() {
       studyDays: []
     })
   )
+
+  useEffect(() => {
+    saveStorage('tinyllm-chat-history', chatTurns)
+  }, [chatTurns])
+
+  useEffect(() => {
+    saveStorage('tinyllm-chat-subject', subject)
+    saveStorage('tinyllm-chat-document', selectedDocument)
+  }, [subject, selectedDocument])
 
   const today = new Date().toLocaleDateString('en-US', {
     weekday: 'long',
@@ -267,6 +305,9 @@ function App() {
 
       setHealth(healthData.status === 'success' ? 'Connected' : 'Attention')
       setFiles(documents)
+      if (selectedDocument !== 'All' && !documents.some(file => file.relative_path === selectedDocument)) {
+        setSelectedDocument('All')
+      }
       setStats({
         chunks: Number(healthData.chunks ?? healthData.total_chunks ?? 0),
         files: documents.length,
@@ -311,6 +352,9 @@ function App() {
       if (viewingFile?.relative_path === file.relative_path) {
         setViewingFile(null)
       }
+      if (selectedDocument === file.relative_path) {
+        setSelectedDocument('All')
+      }
 
       await refresh()
       setNotice(`${file.source} was deleted successfully.`)
@@ -342,18 +386,95 @@ function App() {
   const pendingTasks = plan.length - completedTasks
   const activeFlashcard = flashcards[cardIndex]
 
+  async function loadAndroidModel(): Promise<boolean> {
+    if (Capacitor.getPlatform() !== 'android') {
+      setNotice('Native Llama is available in the Android app.')
+      return false
+    }
+
+    setNativeBusy(true)
+    setNativeOutput('')
+    setNativeStatus('Loading model...')
+    setNotice('Loading local Llama 3.2 model...')
+
+    try {
+      await LlamaNative.getVersion()
+      setNativeStatus('Native engine ready')
+      const model = await LlamaNative.getModelPath()
+      const result = await LlamaNative.loadModel({ path: model.path })
+
+      if (!result.loaded) throw new Error('Model loading was not confirmed.')
+
+      setNativeModelLoaded(true)
+      setNativeStatus('Llama 3.2 loaded')
+      setNotice('Native model loaded successfully.')
+      return true
+    } catch (error) {
+      setNativeModelLoaded(false)
+      setNativeStatus('Model loading failed')
+      setNotice(errorMessage(error, 'Could not load Android model.'))
+      return false
+    } finally {
+      setNativeBusy(false)
+    }
+  }
+
+  async function testAndroidInference() {
+    if (Capacitor.getPlatform() !== 'android') return
+
+    setNativeBusy(true)
+    setNativeOutput('')
+
+    try {
+      if (!nativeModelLoaded) {
+        const loaded = await loadAndroidModel()
+        if (!loaded) return
+      }
+
+      setNotice('Running local inference...')
+      const result = await LlamaNative.generate({
+        prompt: 'Explain what an algorithm is in two simple sentences.',
+        maxTokens: 96
+      })
+
+      setNativeOutput(result.text || 'The model returned an empty response.')
+      setNativeStatus('Inference test completed')
+      setNotice('Native inference test completed.')
+    } catch (error) {
+      setNativeStatus('Inference failed')
+      setNotice(errorMessage(error, 'Native inference failed.'))
+    } finally {
+      setNativeBusy(false)
+    }
+  }
+
   async function ask(e?: FormEvent) {
     e?.preventDefault()
 
-    if (!question.trim() || busy) return
+    const askedQuestion = question.trim()
+    if (!askedQuestion || busy) return
+
+    const turnId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const updateTurn = (patch: Partial<ChatTurn>) => {
+      setChatTurns(previous => previous.map(turn =>
+        turn.id === turnId ? { ...turn, ...patch } : turn
+      ))
+    }
+
+    setChatTurns(previous => [...previous, {
+      id: turnId,
+      question: askedQuestion,
+      answer: '',
+      sources: [],
+      diagrams: [],
+      createdAt: new Date().toISOString()
+    }])
+    setQuestion('')
 
     const controller = new AbortController()
     abortController.current = controller
 
     setBusy(true)
-    setAnswer('')
-    setSources([])
-    setDiagrams([])
     setNotice('Starting Llama 3.2...')
 
     let completed = false
@@ -368,18 +489,75 @@ function App() {
       }
 
       if (pendingAnswer) {
-        const pending = pendingAnswer
         pendingAnswer = ''
-        setAnswer(previous => previous + pending)
+        updateTurn({ answer: receivedAnswer })
       }
     }
 
     try {
-      const response = await fetch(`${API}/api/chat/stream`, {
+      if (Capacitor.getPlatform() === 'android') {
+      setNotice('Preparing your study materials...')
+      const response = await fetch(`${API}/api/chat/prepare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          query: question.trim(),
+          query: askedQuestion,
+          subject: subject === 'All' ? null : subject,
+          document: selectedDocument === 'All' ? null : selectedDocument,
+          marks
+        }),
+        signal: controller.signal
+      })
+
+      const data = await readResponse(response)
+      if (!response.ok) {
+        throw new Error(data.detail || 'Could not retrieve study materials.')
+      }
+
+      updateTurn({ sources: data.sources || [], diagrams: data.diagrams || [] })
+
+      if (!data.has_material) {
+        const fallback = data.fallback_answer || 'No relevant material was found in your selected study sources.'
+        updateTurn({ answer: fallback })
+        completed = true
+        updateActivity('questions')
+        setNotice('No matching study material was found.')
+        return
+      }
+
+      if (!nativeModelLoaded) {
+        setNotice('Loading the local Llama model...')
+        const loaded = await loadAndroidModel()
+        if (!loaded) throw new Error('Load the Android Llama model in Settings before asking questions.')
+      }
+
+      const messages = Array.isArray(data.messages) ? data.messages : []
+      const prompt = messages.map((message: any) =>
+        `${String(message.role || 'user').toUpperCase()}:\n${String(message.content || '')}`
+      ).join('\n\n')
+
+      if (!prompt.trim()) throw new Error('The backend returned an empty study prompt.')
+
+      setNotice('Generating your answer with on-device Llama 3.2...')
+      const tokenLimits: Record<number, number> = { 2: 120, 5: 256, 10: 256, 15: 256 }
+      const result = await LlamaNative.generate({
+        prompt,
+        maxTokens: tokenLimits[marks] || 256
+      })
+
+      receivedAnswer = result.text || 'The local model returned an empty response.'
+      updateTurn({ answer: receivedAnswer })
+      completed = true
+      setNativeStatus('Llama 3.2 ready')
+      updateActivity('questions')
+      setNotice('Answer generated using your retrieved study materials and on-device Llama.')
+      return
+    }
+    const response = await fetch(`${API}/api/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: askedQuestion,
           subject: subject === 'All' ? null : subject,
           document: selectedDocument === 'All' ? null : selectedDocument,
           marks
@@ -412,8 +590,7 @@ function App() {
         }
 
         if (event.type === 'start') {
-          setSources(event.sources || [])
-          setDiagrams(event.diagrams || [])
+          updateTurn({ sources: event.sources || [], diagrams: event.diagrams || [] })
           setNotice('Generating your answer...')
         }
 
@@ -428,7 +605,7 @@ function App() {
               pendingAnswer = ''
               animationFrame = null
               if (pending) {
-                setAnswer(previous => previous + pending)
+                updateTurn({ answer: receivedAnswer })
               }
             })
           }
@@ -436,8 +613,7 @@ function App() {
 
         if (event.type === 'done') {
           flushPendingAnswer()
-          setSources(event.sources || [])
-          setDiagrams(event.diagrams || [])
+          updateTurn({ sources: event.sources || [], diagrams: event.diagrams || [] })
           completed = true
         }
 
@@ -481,7 +657,7 @@ function App() {
         setNotice(message)
 
         if (!receivedAnswer) {
-          setAnswer(message)
+          updateTurn({ answer: message })
         }
       }
     } finally {
@@ -529,7 +705,9 @@ function App() {
         throw new Error(data.detail || 'Upload failed.')
       }
 
-      setNotice(`${data.filename || file.name} uploaded and indexed successfully.`)
+      setNotice(`${data.filename || file.name} uploaded and indexed successfully. The AI Tutor is now set to use this document.`)
+      if (data.subject) setSubject(data.subject)
+      if (data.relative_path) setSelectedDocument(data.relative_path)
       await refresh()
     } catch (error) {
       setNotice(errorMessage(error, 'Upload failed.'))
@@ -914,12 +1092,12 @@ ANSWER: [a concise but complete answer suitable for exam revision]`,
                     <span>• Grounded answers • Llama 3.2</span>
                   </div>
 
-                  <div className="chat-body">
-                    {!answer && !busy ? (
+                  <div className="chat-body" ref={chatBodyRef}>
+                    {chatTurns.length === 0 ? (
                       <div className="chat-welcome">
                         <div className="welcome-icon"><Sparkles /></div>
                         <h2>What are we learning today?</h2>
-                        <p>Ask a question from your uploaded VTU notes. Choose the subject and marks to shape your answer.</p>
+                        <p>Ask a question from your uploaded VTU notes. Choose the subject and document to keep answers grounded in the right material.</p>
                         <div className="suggestions">
                           {[
                             'Define finite automata.',
@@ -930,64 +1108,55 @@ ANSWER: [a concise but complete answer suitable for exam revision]`,
                           ))}
                         </div>
                       </div>
-                    ) : (
-                      <>
-                        <div className="user-bubble">{question}</div>
+                    ) : chatTurns.map((turn, index) => (
+                      <article className="chat-turn" key={turn.id}>
+                        <div className="user-bubble">{turn.question}</div>
                         <div className="answer-block">
-                          <div className="answer-label"><Sparkles size={15} /> TINY LLM RESPONSE</div>
-
-                          {answer ? (
-                            <div className="answer-text">
-                              <MarkdownContent content={answer} />
-                              {busy && <span className="stream-cursor"> ▍</span>}
+                          <div className="answer-label"><Sparkles size={15} /> TINY LLM RESPONSE <span>#{index + 1}</span></div>
+                          {turn.answer ? (
+                            <div className="answer-text"><MarkdownContent content={turn.answer} />
+                              {busy && index === chatTurns.length - 1 && <span className="stream-cursor"> ▍</span>}
                             </div>
                           ) : (
-                            <p className="muted">
-                              {busy
-                                ? 'Retrieving relevant notes and starting Llama 3.2...'
-                                : 'Your answer will appear here.'}
-                            </p>
+                            <p className="muted">{busy && index === chatTurns.length - 1 ? 'Retrieving relevant notes and generating your answer...' : 'No response was saved for this question.'}</p>
                           )}
-
-                          {diagrams.length > 0 && (
+                          {turn.diagrams.length > 0 && (
                             <div className="diagram-section">
-                              <h3>Related diagrams and study material images</h3>
+                              <h3>Related diagrams from your notes</h3>
                               <div className="diagram-grid">
-                                {diagrams.map(diagram => (
+                                {turn.diagrams.map(diagram => (
                                   <div className="diagram-card" key={diagram.id}>
-                                    <img
-                                      src={`${API}${diagram.url}`}
-                                      alt={`Study material diagram from ${diagram.source || 'uploaded notes'}`}
-                                      loading="lazy"
-                                    />
-                                    <div className="diagram-caption">
-                                      <b>{diagram.source || 'Study material'}</b>
-                                      {diagram.page && <span>Page {diagram.page}</span>}
-                                    </div>
+                                    <img src={`${API}${diagram.url}`} alt={`Study material diagram from ${diagram.source || 'uploaded notes'}`} loading="lazy" />
+                                    <div className="diagram-caption"><b>{diagram.source || 'Study material'}</b>{diagram.page && <span>Page {diagram.page}</span>}</div>
                                   </div>
                                 ))}
                               </div>
                             </div>
                           )}
-
-                          {sources.length > 0 && (
+                          {turn.sources.length > 0 && (
                             <div className="source-list">
                               <b>Sources referenced</b>
-                              {sources.map((source, index) => (
-                                <span key={`${source}-${index}`}><FileText size={13} />{source}</span>
+                              {turn.sources.map((source, sourceIndex) => (
+                                <span key={`${source}-${sourceIndex}`}><FileText size={13} />{source}</span>
                               ))}
                             </div>
                           )}
                         </div>
-                      </>
-                    )}
+                      </article>
+                    ))}
                   </div>
 
                   <form className="composer" onSubmit={ask}>
                     <textarea
                       value={question}
                       onChange={e => setQuestion(e.target.value)}
-                      placeholder="Ask a question about your study materials..."
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault()
+                          if (!busy && question.trim()) void ask()
+                        }
+                      }}
+                      placeholder="Ask a question... (Enter to send, Shift+Enter for a new line)"
                       rows={2}
                       disabled={busy}
                     />
@@ -1041,6 +1210,11 @@ ANSWER: [a concise but complete answer suitable for exam revision]`,
                       </option>
                     ))}
                   </select>
+                  {selectedDocument !== 'All' && (
+                    <p className="document-scope-hint">
+                      Tutor source locked to: {assistantDocuments.find(file => file.relative_path === selectedDocument)?.source || 'selected document'}
+                    </p>
+                  )}
 
                   <label>ANSWER LENGTH</label>
                   <div className="mark-options">
@@ -1059,9 +1233,7 @@ ANSWER: [a concise but complete answer suitable for exam revision]`,
                   <button className="text-btn" onClick={() => {
                     stopGeneration()
                     setQuestion('')
-                    setAnswer('')
-                    setSources([])
-                    setDiagrams([])
+                    setChatTurns([])
                     setNotice('')
                   }}>
                     <RotateCcw size={14} /> Clear conversation
@@ -1420,7 +1592,37 @@ ANSWER: [a concise but complete answer suitable for exam revision]`,
               />
 
               <div className="panel settings-page">
-                <h3>Connection</h3>
+                <h3>Android native Llama engine</h3>
+                <p>Load the local GGUF model and test on-device inference.</p>
+
+                <div className="setting-row">
+                  <div><b>Native engine status</b><p>{nativeStatus}</p></div>
+                  <span className={nativeModelLoaded ? 'pill-good' : 'pill-warn'}>
+                    {nativeModelLoaded ? 'Ready' : 'Not ready'}
+                  </span>
+                </div>
+
+                <div className="setting-row">
+                  <div><b>Load local model</b><p>Uses llama3.2.gguf in Android app storage.</p></div>
+                  <button className="text-btn" onClick={() => void loadAndroidModel()}
+                    disabled={nativeBusy || Capacitor.getPlatform() !== 'android'}>
+                    <Brain size={15} /> {nativeBusy ? 'Please wait...' : 'Load model'}
+                  </button>
+                </div>
+
+                <div className="setting-row">
+                  <div><b>Test local inference</b><p>Generate a response directly on this device.</p></div>
+                  <button className="text-btn" onClick={() => void testAndroidInference()}
+                    disabled={nativeBusy || Capacitor.getPlatform() !== 'android'}>
+                    <Sparkles size={15} /> Test inference
+                  </button>
+                </div>
+
+                {nativeOutput && <div className="answer-text" style={{ marginTop: 16 }}>
+                  <b>Native model response</b><p>{nativeOutput}</p>
+                </div>}
+
+                <h3 style={{ marginTop: 28 }}>Connection</h3>
 
                 <div className="setting-row">
                   <div><b>FastAPI backend</b><p>Local service at http://localhost:8000</p></div>
